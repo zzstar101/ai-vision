@@ -150,6 +150,74 @@ class PricingApiTests(TestCase):
         self.assertIn('tariff', next(price for price in pricing.get_space_model_prices(self.space)
                                     if price['provider'] == 'image-supplier'))
 
+    def test_import_batches_rule_queries_for_preview_and_save(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from apps.core.models import ModelPricingRule
+
+        rules = [{**self.body, 'model': f'route-{i}'} for i in range(100)]
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                with CaptureQueriesContext(connection) as queries:
+                    response = self.client.post(self.base + '/rules/import', {
+                        'format': 'json', 'document': json.dumps({'rules': rules}), 'preview': preview,
+                    }, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                statements = [q for q in queries if ModelPricingRule._meta.db_table in q['sql']]
+                # Allow the backend to split inserts, but never query once per rule.
+                self.assertGreater(len(statements), 0)
+                self.assertLessEqual(len(statements), 6)
+                rows = response.data['data']['rules']
+                self.assertEqual([r['model'] for r in rows], [r['model'] for r in rules])
+                stored = ModelPricingRule.objects.filter(space=self.space).values_list('uuid', flat=True)
+                self.assertCountEqual(stored, [] if preview else [r['uuid'] for r in rows])
+
+    def test_import_reports_first_conflict_and_rolls_back_earlier_batches(self):
+        from apps.core.models import ModelPricingRule
+
+        existing = {**self.body, 'model': 'existing'}
+        self.assertEqual(self.client.post(self.base + '/rules', existing, format='json').status_code, 200)
+        duplicate = {**self.body, 'effectiveFrom': '2026-10-26T08:00:00+08:00'}
+        middle = [{**self.body, 'model': f'route-{i}'} for i in range(pricing.RULE_IMPORT_BATCH_SIZE)]
+        for preview in (True, False):
+            for rules, index in (
+                ([self.body, duplicate], 2),
+                ([self.body, existing], 2),
+                ([self.body, duplicate, {}], 2),
+                ([self.body, *middle, duplicate], len(middle) + 2),
+            ):
+                with self.subTest(preview=preview, size=len(rules), conflict=index):
+                    response = self.client.post(self.base + '/rules/import', {
+                        'format': 'json', 'document': json.dumps({'rules': rules}), 'preview': preview,
+                    }, format='json')
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn(f'Rule {index}: Deactivate the existing rule', response.data['message'])
+                    stored = ModelPricingRule.objects.filter(space=self.space).values_list('model', flat=True)
+                    self.assertEqual(list(stored), ['existing'])
+
+    def test_import_reports_first_error_when_effective_from_overflows(self):
+        from itertools import product
+        from apps.core.models import ModelPricingRule
+
+        self.assertEqual(self.client.post(self.base + '/rules', self.body, format='json').status_code, 200)
+        batch = [{**self.body, 'model': f'route-{i}'} for i in range(pricing.RULE_IMPORT_BATCH_SIZE)]
+        timestamps = ('9999-12-31T23:59:59-08:00', '0001-01-01T00:00:00+08:00')
+        for preview, prefix, timestamp in product((True, False), ([], batch), timestamps):
+            invalid = {**self.body, 'model': 'overflow', 'effectiveFrom': timestamp}
+            index = len(prefix) + 1
+            for rows, error in (
+                ([self.body, invalid], 'Deactivate the existing rule'),
+                ([invalid], 'effectiveFrom'),
+            ):
+                with self.subTest(preview=preview, row=index, timestamp=timestamp, error=error):
+                    response = self.client.post(self.base + '/rules/import', {
+                        'format': 'json', 'document': json.dumps({'rules': prefix + rows}), 'preview': preview,
+                    }, format='json')
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn(f'Rule {index}: {error}', response.data['message'])
+                    stored = ModelPricingRule.objects.filter(space=self.space).values_list('model', flat=True)
+                    self.assertEqual(list(stored), [self.body['model']])
+
     def test_supplier_conversion_is_bound_to_its_currency_even_with_overrides(self):
         def preview(defaults, **fields):
             rule = {key: value for key, value in self.body.items() if key != 'rates'}
@@ -375,7 +443,7 @@ class PricingApiTests(TestCase):
                 'attributes': {'langfuse.observation.type': 'GENERATION', 'gen_ai.request.model': 'same',
                     'gen_ai.provider.name': 'openai', 'gen_ai.usage.input_tokens': 10, 'gen_ai.usage.output_tokens': 2}})
         payload = {'data': [{'traceId': 'trace', 'spans': spans}],
-                   'meta': {'complete': True, 'totalItems': 1, 'from': lower, 'to': upper}}
+                   'meta': {'complete': True, 'totalItems': 1, 'from': lower, 'to': upper, 'pricingContext': 'v1'}}
         with patch('apps.core.services.model_pricing.resolve_signoz_runtime_config', return_value={}):
             with patch('apps.core.trace_query.signoz.provider.SignozTraceProvider._window', return_value=(NativeTraceWindow(payload['data'], project_id=str(self.space.uuid), prices=pricing.get_space_model_prices(self.space)), payload['meta'])):
                 response = self.client.get(self.base + '/inventory', {'from': str(lower), 'to': str(upper)})
@@ -405,7 +473,7 @@ class PricingApiTests(TestCase):
             {'traceId': 'b', 'spans': [span('b', 'call', 'independent', lower + 1)]},
         ]
         window = NativeTraceWindow(details, project_id=str(self.space.uuid), prices=[])
-        meta = {'from': lower, 'to': upper, 'complete': True, 'totalItems': 2}
+        meta = {'from': lower, 'to': upper, 'complete': True, 'totalItems': 2, 'pricingContext': 'v1'}
         with (
             patch('apps.core.services.model_pricing.resolve_signoz_runtime_config', return_value={}),
             patch('apps.core.trace_query.signoz.provider.SignozTraceProvider._window', return_value=(window, meta)),
@@ -455,11 +523,11 @@ class PricingApiTests(TestCase):
         ordinary_trace = trace('ordinary', 'production-model', '0.125', ordinary.uuid)
         demo_trace = trace('demo', 'demo-model', '0.875', demo.uuid)
 
-        def inventory_window(query, *, _metrics, _pricing_inventory):
+        def inventory_window(query, *, _metrics, _pricing_inventory, _pricing_context=False):
             details = [demo_trace] if query.agent_uuid else [ordinary_trace, demo_trace]
             return (
                 NativeTraceWindow(details, project_id=str(self.space.uuid)),
-                {'complete': True, 'totalItems': len(details), 'from': lower, 'to': upper},
+                {'complete': True, 'totalItems': len(details), 'from': lower, 'to': upper, 'pricingContext': 'v1'},
             )
 
         def inventory(**scope):
