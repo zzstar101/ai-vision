@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query"
 
 export const PRICING_INVENTORY_QUERY = "model-pricing-inventory"
+export const PRICING_DELETE_PREVIEW_QUERY = "model-pricing-delete-preview"
 
 // Session list/detail/usage keys include their semantics version before the
 // Space. Match the owning key layout, never any occurrence of the Space ID.
@@ -9,6 +10,7 @@ const spacePositions = new Map<string, number>([
   [PRICING_INVENTORY_QUERY, 1],
   ["model-pricing-catalog", 1],
   ["model-pricing-explain", 1],
+  [PRICING_DELETE_PREVIEW_QUERY, 1],
   ["nativeTraceList", 1],
   ["nativeTraceDetail", 1],
   ["nativeSpanDetail", 1],
@@ -33,13 +35,17 @@ const sharedDetails = new Set([
 export async function invalidateModelPricingQueries(
   client: QueryClient,
   spaceId: string,
-  scope: "space" | "global" = "space"
+  scope: "space" | "global" = "space",
+  options?: { includeDeletePreview?: boolean }
 ) {
   if (!spaceId) return
+  const includeDeletePreview = options?.includeDeletePreview ?? true
   const filters = {
     predicate: ({ queryKey }: { queryKey: readonly unknown[] }) => {
       const kind = queryKey[0]
       if (typeof kind !== "string") return false
+      if (!includeDeletePreview && kind === PRICING_DELETE_PREVIEW_QUERY)
+        return false
       const position = spacePositions.get(kind)
       if (scope === "global")
         return position !== undefined || sharedDetails.has(kind)
