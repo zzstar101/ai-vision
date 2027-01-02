@@ -1188,7 +1188,8 @@ an earlier attempt with that verdict. Within this set, each Record UUID contribu
 ordered by highest numeric attempt and latest write `period` at native nanosecond precision.
 When both keys tie, prefer a reviewed row over `pending`, then the latest `reviewed_at`
 instant. Honor explicit offsets and interpret naive times in the service's local timezone.
-Missing and empty review times sort last. For equal instants or two missing times, prefer a
+Missing times, empty values and Unix epochs outside the supported datetime range sort last
+in both version selection and list ordering. For equal instants or two missing times, prefer a
 terminal status (`confirmed` or `falsePositive`), then status descending. Remaining ties use
 Space, Trace and Span IDs ascending in SigNoz and serialized body descending in flat stores
 without span keys. The `review_status`, keyword and historical category filters apply to the

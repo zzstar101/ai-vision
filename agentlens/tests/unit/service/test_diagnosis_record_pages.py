@@ -181,6 +181,8 @@ def _write_review(store, written, status, reviewed_at, *, attempt=10):
         (("skipped", "2026-12-01T10:00:00+08:00"), ("falsePositive", "2026-12-01T02:00:00Z"), 409),
         (("cannotJudge", ""), ("confirmed", None), 409),
         (("confirmed", None), ("falsePositive", None), 409),
+        (("skipped", "9" * 24), ("confirmed", "2026-12-01T03:00:00Z"), 409),
+        (("confirmed", "9" * 400), ("skipped", "1796094000000"), 200),
         (("confirmed", None), ("skipped", "2026-12-01T03:00:00Z"), 200),
         (("skipped", "2026-12-01T03:00:00Z"), ("cannotJudge", "2026-12-01T03:00:00.000001Z"), 200),
     ],
@@ -407,6 +409,31 @@ def test_time_sorts_use_instants_then_uuid_and_keep_nulls_last(engine, list_reco
         pages = [list_records(sort_order=order, offset=i, limit=1) for i in range(len(values))]
         assert all(page["total"] == len(values) for page in pages)
         assert [page["items"][0]["uuid"] for page in pages] == [f"R{i:03d}" for i in expected]
+
+
+def test_unrepresentable_epochs_sort_with_missing_times(engine, list_records):
+    created = datetime.now() - timedelta(hours=1)
+    values = [
+        "9" * 24,
+        None,
+        "12²",
+        "9" * 400,
+        "253402300800000000000",  # Year 10000 in nanoseconds.
+        "253402300799999999999",  # Also rounds to year 10000 as a Python float.
+        "0001796094000",
+        " 1796094000000 ",
+        "1796094000000000",
+        "1796094000000000000",
+        "2026-12-01T03:00:01Z",
+    ]
+    _insert(engine, [_span(i, created, diagnosed_at=value) for i, value in enumerate(values, 1)])
+    for direction, valid in (("asc", [7, 8, 9, 10, 11]), ("desc", [11, 7, 8, 9, 10])):
+        expected = [f"R{i:03d}" for i in [*valid, 1, 2, 3, 4, 5, 6]]
+        for filters in ({}, {"keyword": "trace"}):
+            page = list_records(sort_order=direction, **filters)
+            assert page["total"] == len(expected)
+            assert [row["uuid"] for row in page["items"]] == expected
+            assert all(row["diagnosed_at"] is None for row in page["items"][len(valid) :])
 
 
 def test_local_sort_times_use_the_offset_at_the_record_date(engine, list_records, monkeypatch):

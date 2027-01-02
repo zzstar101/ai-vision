@@ -36,14 +36,21 @@ def _time_key(value: str) -> str:
         WHEN RIGHT({value}, 1) = 'Z' THEN LEFT({value}, CHAR_LENGTH({value}) - 1)
         WHEN SUBSTR({value}, -6, 1) IN ('+', '-') THEN LEFT({value}, CHAR_LENGTH({value}) - 6)
         ELSE {value} END"""
+    # Match normalize_record_datetime's float thresholds. Even in nanoseconds,
+    # 253402300800 seconds reaches year 10000. Reject longer inputs before casting.
+    epoch = f"CAST({value} AS DOUBLE)"
     return f"""CASE
         WHEN {value} IS NULL OR {value} = '' THEN NULL
-        WHEN SUBSTR({value}, 5, 1) <> '-' AND {value} REGEXP '^[0-9]+$' THEN
-            CAST({value} AS DECIMAL(24, 0)) * CASE
-                WHEN CHAR_LENGTH({value}) >= 18 THEN 0.001
-                WHEN CHAR_LENGTH({value}) >= 15 THEN 1
-                WHEN CHAR_LENGTH({value}) >= 12 THEN 1000
-                ELSE 1000000 END
+        WHEN SUBSTR({value}, 5, 1) <> '-' AND TRIM({value}) REGEXP '^[0-9]+$' THEN
+            CASE
+                WHEN CHAR_LENGTH(TRIM(LEADING '0' FROM TRIM({value}))) > 21 THEN NULL
+                WHEN {epoch} >= 253402300800e9 THEN NULL
+                ELSE CAST({value} AS DECIMAL(21, 0)) * CASE
+                    WHEN {epoch} >= 1e17 THEN 0.001
+                    WHEN {epoch} >= 1e14 THEN 1
+                    WHEN {epoch} >= 1e11 THEN 1000
+                    ELSE 1000000 END
+            END
         ELSE TIMESTAMPDIFF(MICROSECOND, '1970-01-01', CAST({wall_time} AS DATETIME(6)))
             - 1000000 * CASE
                 WHEN RIGHT({value}, 1) = 'Z' THEN 0
